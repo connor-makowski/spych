@@ -1,10 +1,13 @@
 import json
 import traceback, sys, os, wave, shutil, threading, queue, subprocess, time
-from pvrecorder import PvRecorder
-import numpy as np
-from typing import Any, Union, Optional
-from silero_vad import load_silero_vad
-import torch
+from typing import TYPE_CHECKING, Any, Union, Optional
+
+if TYPE_CHECKING:
+    import numpy as np
+
+# Cached once a CUDA probe fails at runtime so subsequent WhisperModel loads
+# in the same process skip the redundant CUDA init/failure cycle.
+_CUDA_RUNTIME_UNAVAILABLE: bool = False
 
 
 def resolve_cmd(name: str) -> str:
@@ -131,6 +134,8 @@ def set_default_user(name: Optional[str]) -> None:
 
 def save_wav(path: str, buffer: list[int], sample_rate: int = 16000) -> None:
     """Saves a raw PCM buffer to a .wav file."""
+    import numpy as np
+
     with wave.open(path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -138,7 +143,7 @@ def save_wav(path: str, buffer: list[int], sample_rate: int = 16000) -> None:
         wf.writeframes(np.array(buffer, dtype=np.int16).tobytes())
 
 
-def get_clean_audio_buffer(buffer: list[int]) -> np.ndarray:
+def get_clean_audio_buffer(buffer: list[int]) -> "np.ndarray":
     """
     Usage:
 
@@ -158,6 +163,8 @@ def get_clean_audio_buffer(buffer: list[int]) -> np.ndarray:
         - What: A float32 numpy array with values normalized to the range [-1.0, 1.0]
         - Note: This format is required by faster-whisper's `transcribe` method
     """
+    import numpy as np
+
     return np.array(buffer, dtype=np.int16).astype(np.float32) / 32768.0
 
 
@@ -185,6 +192,10 @@ def resolve_whisper_device(device: str) -> str:
     """
     if device != "auto":
         return device
+    if _CUDA_RUNTIME_UNAVAILABLE:
+        return "cpu"
+    import torch
+
     if torch.cuda.is_available():
         return "cuda"
     return "cpu"
@@ -237,6 +248,8 @@ def load_whisper_model(
       is discarded; only the side-effect of triggering CUDA initialisation matters.
     - If the CPU fallback also raises, the exception propagates normally.
     """
+    global _CUDA_RUNTIME_UNAVAILABLE
+    import numpy as np
     from faster_whisper import WhisperModel
 
     def _build(dev: str, ct: str) -> WhisperModel:
@@ -246,6 +259,9 @@ def load_whisper_model(
         dummy = np.zeros(int(16000 * 0.1), dtype=np.float32)
         list(model.transcribe(dummy, beam_size=1)[0])
 
+    if device != "cpu" and _CUDA_RUNTIME_UNAVAILABLE:
+        return _build("cpu", "int8")
+
     try:
         model = _build(device, compute_type)
         if device != "cpu":
@@ -253,6 +269,7 @@ def load_whisper_model(
         return model
     except RuntimeError as e:
         if device != "cpu":
+            _CUDA_RUNTIME_UNAVAILABLE = True
             print(
                 f"WARNING: Could not use WhisperModel on '{device}' "
                 f"({e}). Falling back to CPU."
@@ -294,6 +311,8 @@ class Recorder:
 
     def ensure_vad(self) -> None:
         if not hasattr(self, "_vad_model"):
+            from silero_vad import load_silero_vad
+
             self._vad_model = load_silero_vad()
             self._vad_model.eval()
 
@@ -325,6 +344,8 @@ class Recorder:
             - Type: list[int]
             - What: A flat list of raw int16 PCM samples at the configured sample rate
         """
+        from pvrecorder import PvRecorder
+
         recorder = PvRecorder(
             device_index=device_index, frame_length=self.frame_length
         )
@@ -402,6 +423,9 @@ class Recorder:
             - Type: list[int]
             - What: Flat list of raw int16 PCM samples representing the captured utterance
         """
+        from pvrecorder import PvRecorder
+        import torch
+
         self.ensure_vad()
         frame_ms = self.frame_length / self.sample_rate * 1000
         max_speech_frames = int(max_speech_duration_s * 1000 / frame_ms)
@@ -782,7 +806,10 @@ class StreamJsonCommand:
     """
 
     def __init__(
-        self, cmd: list[str], input_text: Optional[str] = None
+        self,
+        cmd: list[str],
+        input_text: Optional[str] = None,
+        env: Optional[dict[str, str]] = None,
     ) -> None:
         """
         Usage:
@@ -803,9 +830,17 @@ class StreamJsonCommand:
             - Type: str | None
             - What: Text to write to the process's stdin before closing it.
             - Default: None
+
+        - `env`:
+            - Type: dict[str, str] | None
+            - What: Extra environment variables merged on top of `os.environ`
+              for the subprocess. When None, inherits the parent environment.
+            - Default: None
         """
         if os.name == "nt":
             cmd = ["cmd.exe", "/c"] + cmd
+
+        proc_env = {**os.environ, **env} if env is not None else None
 
         proc = subprocess.Popen(
             cmd,
@@ -816,6 +851,7 @@ class StreamJsonCommand:
             encoding="utf-8",
             errors="replace",
             shell=False,
+            env=proc_env,
         )
 
         if input_text:

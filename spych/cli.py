@@ -8,6 +8,7 @@ Examples:
     spych ollama --model llama3.2:latest
     spych --theme light claude_code_cli
     spych claude_code_sdk --setting-sources user project local
+    spych claude-local --model qwen3-coder:latest
     spych codex_cli --listen-duration 8
     spych antigravity_cli
     spych opencode_cli --model anthropic/claude-sonnet-4-5
@@ -262,6 +263,7 @@ def main():
     # Aliases → canonical name; used to normalise args.agent after parsing.
     _AGENT_ALIASES: dict[str, str] = {
         "claude": "claude_code_sdk",
+        "claude_local": "claude-local",
         "codex": "codex_cli",
         "gemini": "antigravity_cli",
         "google": "antigravity_cli",
@@ -320,6 +322,42 @@ def main():
     _add_shared_args(p_claude_sdk)
     _add_agent_args(p_claude_sdk)
     p_claude_sdk.add_argument(
+        "--setting-sources",
+        nargs="+",
+        metavar="SOURCE",
+        default=["user", "project", "local"],
+        help="Claude Code settings sources to load (default: user project local)",
+    )
+
+    # ------------------------------------------------------------------ #
+    # claude-local                                                         #
+    # ------------------------------------------------------------------ #
+    p_claude_local = subparsers.add_parser(
+        "claude-local",
+        aliases=["claude_local"],
+        help="Voice-control Claude Code backed by a local Ollama/Anthropic-compatible server",
+    )
+    _add_shared_args(p_claude_local)
+    _add_agent_args(p_claude_local)
+    p_claude_local.add_argument(
+        "--model",
+        default="qwen3-coder:latest",
+        metavar="MODEL",
+        help="Local Ollama/server model name (default: qwen3-coder:latest)",
+    )
+    p_claude_local.add_argument(
+        "--host",
+        default="http://localhost:11434",
+        metavar="URL",
+        help="Local Anthropic-compatible server URL (default: http://localhost:11434)",
+    )
+    p_claude_local.add_argument(
+        "--auth-token",
+        default="ollama",
+        metavar="TOKEN",
+        help="ANTHROPIC_AUTH_TOKEN value sent to the local server (default: ollama)",
+    )
+    p_claude_local.add_argument(
         "--setting-sources",
         nargs="+",
         metavar="SOURCE",
@@ -656,6 +694,8 @@ def main():
             "claude",
             "claude_code_sdk",
             "claude_sdk",
+            "claude-local",
+            "claude_local",
             "codex_cli",
             "codex",
             "antigravity_cli",
@@ -667,8 +707,8 @@ def main():
             "ollama",
         ],
         help=(
-            "Agents to run. Choices: claude (claude_code_cli), "
-            "claude_sdk (claude_code_sdk), codex (codex_cli), "
+            "Agents to run. Choices: claude (claude_code_sdk), "
+            "claude_code_cli, claude-local, codex (codex_cli), "
             "antigravity (antigravity_cli), opencode (opencode_cli), ollama"
         ),
     )
@@ -770,13 +810,31 @@ def main():
         metavar="MODEL",
         help="OpenCode model in provider/model format. Only used when opencode_cli is in --agents.",
     )
-    # claude_code_sdk-specific flag
+    # claude_code_sdk / claude-local specific flags
     p_multi.add_argument(
         "--setting-sources",
         nargs="+",
         metavar="SOURCE",
         default=["user", "project", "local"],
-        help="Claude Code SDK setting sources (default: user project local). Only used when claude_code_sdk is in --agents.",
+        help="Claude Code SDK setting sources (default: user project local). Only used when claude_code_sdk or claude-local is in --agents.",
+    )
+    p_multi.add_argument(
+        "--claude-local-model",
+        default="qwen3-coder:latest",
+        metavar="MODEL",
+        help="Model for claude-local (default: qwen3-coder:latest). Only used when claude-local is in --agents.",
+    )
+    p_multi.add_argument(
+        "--claude-local-host",
+        default="http://localhost:11434",
+        metavar="URL",
+        help="Local server URL for claude-local (default: http://localhost:11434). Only used when claude-local is in --agents.",
+    )
+    p_multi.add_argument(
+        "--claude-local-auth-token",
+        default="ollama",
+        metavar="TOKEN",
+        help="ANTHROPIC_AUTH_TOKEN for claude-local (default: ollama). Only used when claude-local is in --agents.",
     )
 
     # ------------------------------------------------------------------ #
@@ -912,6 +970,7 @@ def main():
         "ollama": ["llama", "ollama", "lama"],
         "claude_code_cli": ["claude", "clod", "cloud", "clawed"],
         "claude_code_sdk": ["claude", "clod", "cloud", "clawed"],
+        "claude-local": ["claude local", "local claude"],
         "codex_cli": ["codex"],
         "antigravity_cli": ["antigravity", "gravity", "google", "gemini"],
         "opencode_cli": ["opencode", "open code"],
@@ -921,6 +980,7 @@ def main():
         "ollama": "Ollama",
         "claude_code_cli": "Claude Code CLI",
         "claude_code_sdk": "Claude Code SDK",
+        "claude-local": "Claude Local",
         "codex_cli": "Codex CLI",
         "antigravity_cli": "Antigravity CLI",
         "opencode_cli": "OpenCode CLI",
@@ -1003,6 +1063,25 @@ def main():
         )
         try:
             claude_code_sdk(**kwargs)
+        finally:
+            if dashboard is not None:
+                dashboard.stop()
+
+    elif args.agent == "claude-local":
+        from spych.agents import claude_local
+
+        kwargs = _build_agent_kwargs(args)
+        kwargs["model"] = args.model
+        kwargs["host"] = args.host
+        kwargs["auth_token"] = args.auth_token
+        kwargs["setting_sources"] = args.setting_sources
+        dashboard = (
+            _start_dashboard("Claude Local", "ClaudeLocalResponder", kwargs)
+            if not args.verbose
+            else None
+        )
+        try:
+            claude_local(**kwargs)
         finally:
             if dashboard is not None:
                 dashboard.stop()
@@ -1350,6 +1429,7 @@ def main():
             _multi_name_map = {
                 "claude_code_cli": "Claude",
                 "claude_code_sdk": "Claude",
+                "claude-local": "Claude Local",
                 "codex_cli": "Codex",
                 "antigravity_cli": "Antigravity",
                 "opencode_cli": "OpenCode",
@@ -1414,6 +1494,33 @@ def main():
                             ),
                         ),
                         "wake_words": ["claude", "clod", "cloud", "clawed"],
+                        "terminate_words": args.terminate_words,
+                    }
+                )
+
+            elif agent_name == "claude-local":
+                from spych.agents.claude import ClaudeLocalResponder
+
+                entries.append(
+                    {
+                        "responder": ClaudeLocalResponder(
+                            spych_object=spych_object,
+                            model=args.claude_local_model,
+                            host=args.claude_local_host,
+                            auth_token=args.claude_local_auth_token,
+                            continue_conversation=args.continue_conversation,
+                            listen_duration=args.listen_duration,
+                            follow_up_listen_duration=args.follow_up_listen_duration,
+                            inactivity_timeout=args.inactivity_timeout,
+                            speaker_backend=args.speaker_backend,
+                            use_speaker=args.use_speaker,
+                            setting_sources=args.setting_sources,
+                            show_tool_events=args.show_tool_events,
+                            dashboard=multi_dashboard,
+                            user=args.user,
+                            display_name=_AGENT_RESPONDERS.get("claude-local"),
+                        ),
+                        "wake_words": ["claude local", "local claude"],
                         "terminate_words": args.terminate_words,
                     }
                 )

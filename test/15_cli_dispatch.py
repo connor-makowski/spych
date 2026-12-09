@@ -34,6 +34,17 @@ def _no_orchestrator_start(monkeypatch):
     monkeypatch.setattr(SpychOrchestrator, "start", lambda self: None)
 
 
+def test_cli_import_is_lazy():
+    import subprocess
+
+    code = (
+        "import sys, spych.cli; "
+        "heavy = [m for m in ('torch', 'faster_whisper', 'silero_vad', 'pygame', 'pvrecorder') if m in sys.modules]; "
+        "assert not heavy, f'Eagerly imported heavy modules: {heavy}'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_cli_ollama_dispatch(monkeypatch):
     _run(
         monkeypatch,
@@ -62,6 +73,36 @@ def test_cli_claude_code_sdk_dispatch(monkeypatch):
     )
 
 
+def test_cli_claude_local_dispatch(monkeypatch):
+    _run(
+        monkeypatch,
+        [
+            "claude-local",
+            "--model",
+            "qwen4:latest",
+            "--host",
+            "http://localhost:11434",
+            "--use-speaker",
+            "false",
+            "--verbose",
+        ],
+    )
+
+
+def test_cli_claude_local_alias_dispatch(monkeypatch):
+    _run(
+        monkeypatch,
+        [
+            "claude_local",
+            "--model",
+            "qwen4:latest",
+            "--use-speaker",
+            "false",
+            "--verbose",
+        ],
+    )
+
+
 def test_cli_codex_cli_dispatch(monkeypatch):
     _run(monkeypatch, ["codex_cli", "--use-speaker", "false", "--verbose"])
 
@@ -86,6 +127,23 @@ def test_cli_multi_dispatch(monkeypatch):
             "ollama",
             "--ollama-model",
             "llama3.2:latest",
+            "--use-speaker",
+            "false",
+            "--verbose",
+        ],
+    )
+
+
+def test_cli_multi_claude_and_claude_local_dispatch(monkeypatch):
+    _run(
+        monkeypatch,
+        [
+            "multi",
+            "--agents",
+            "claude",
+            "claude-local",
+            "--claude-local-model",
+            "qwen4:latest",
             "--use-speaker",
             "false",
             "--verbose",

@@ -790,12 +790,45 @@ pip install -r requirements.txt
 ```
 """
 
-from .core import Spych
-from .wake import SpychWake
-from .orchestrator import SpychOrchestrator
-from .session_store import (
-    list_sessions,
-    delete_session,
-    clear_workspace_sessions,
-    clear_all_sessions,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .core import Spych
+    from .orchestrator import SpychOrchestrator
+    from .session_store import (
+        clear_all_sessions,
+        clear_workspace_sessions,
+        delete_session,
+        list_sessions,
+    )
+    from .wake import SpychWake
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "Spych": ("spych.core", "Spych"),
+    "SpychWake": ("spych.wake", "SpychWake"),
+    "SpychOrchestrator": ("spych.orchestrator", "SpychOrchestrator"),
+    "list_sessions": ("spych.session_store", "list_sessions"),
+    "delete_session": ("spych.session_store", "delete_session"),
+    "clear_workspace_sessions": (
+        "spych.session_store",
+        "clear_workspace_sessions",
+    ),
+    "clear_all_sessions": ("spych.session_store", "clear_all_sessions"),
+}
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = import_module(module_name)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

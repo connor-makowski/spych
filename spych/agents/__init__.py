@@ -20,6 +20,8 @@ from spych.agents.claude import (
     LocalClaudeCodeCLIResponder,
     claude_code_sdk,
     LocalClaudeCodeSDKResponder,
+    claude_local,
+    ClaudeLocalResponder,
 )
 from spych.agents.ollama import ollama, OllamaResponder
 from spych.agents.agy import (

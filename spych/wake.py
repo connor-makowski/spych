@@ -1,7 +1,9 @@
 import threading, time
 from queue import Queue, Empty
-from typing import Optional
-from faster_whisper import WhisperModel
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel
 from spych.utils import (
     Notify,
     Recorder,
@@ -110,7 +112,7 @@ class _WakeTranscriber(Notify):
             if w.stop_event.is_set() or w.locked:
                 return
             text = segment.text.lower()
-            for wake_word in wake_words:
+            for wake_word in sorted(wake_words, key=len, reverse=True):
                 if wake_word in text:
                     w.wake(wake_word)
                     return
@@ -134,7 +136,7 @@ class SpychWake(Notify):
         vad_silence_frames_threshold=15,
         vad_speech_pad_frames=5,
         on_terminate=None,
-        wake_model_instance: Optional[WhisperModel] = None,
+        wake_model_instance: Optional["WhisperModel"] = None,
     ):
         """
         Usage:

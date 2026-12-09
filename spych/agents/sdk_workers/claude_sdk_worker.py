@@ -109,14 +109,22 @@ async def main() -> None:
     continue_conv: bool = payload["continue_conversation"]
     last_session_id = payload.get("last_session_id")
     setting_sources: list = payload["setting_sources"]
+    model: str | None = payload.get("model")
+    env: dict[str, str] | None = payload.get("env")
 
-    options = ClaudeAgentOptions(
-        continue_conversation=(
+    options_kwargs: dict = {
+        "continue_conversation": (
             continue_conv if last_session_id is None else False
         ),
-        resume=(last_session_id if continue_conv else None),
-        setting_sources=setting_sources,
-    )
+        "resume": (last_session_id if continue_conv else None),
+        "setting_sources": setting_sources,
+    }
+    if model:
+        options_kwargs["model"] = model
+    if env:
+        options_kwargs["env"] = env
+
+    options = ClaudeAgentOptions(**options_kwargs)
 
     try:
         async with ClaudeSDKClient(options) as client:

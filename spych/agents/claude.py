@@ -3,7 +3,9 @@ import json
 import time
 import importlib
 import re
+import requests
 from spych.core import Spych
+from spych.cli_tools import CliPrinter, theme
 from spych.utils import resolve_cmd, StreamJsonCommand
 from spych.orchestrator import SpychOrchestrator
 from spych.responders import BaseResponder, AgentResponse
@@ -82,6 +84,8 @@ class LocalClaudeCodeSDKResponder(BaseResponder):
         response_style: Optional[str] = None,
         session_id: Optional[str] = None,
         new_session: bool = False,
+        model: Optional[str] = None,
+        env: Optional[dict[str, str]] = None,
         **kwargs,
     ) -> None:
         """
@@ -167,6 +171,10 @@ class LocalClaudeCodeSDKResponder(BaseResponder):
         self.continue_conversation = continue_conversation
         self.setting_sources = list(setting_sources) if setting_sources else []
         self.show_tool_events = show_tool_events
+        self.model = model
+        self.env: Optional[dict[str, str]] = (
+            dict(env) if env is not None else None
+        )
         self._first_call = True
 
     def respond(
@@ -186,15 +194,19 @@ class LocalClaudeCodeSDKResponder(BaseResponder):
         if is_continuation:
             prompt = "Please continue."
 
-        payload = json.dumps(
-            {
-                "user_input": self.format_prompt(prompt),
-                "is_first": is_first,
-                "continue_conversation": self.continue_conversation,
-                "last_session_id": self._last_session_id,
-                "setting_sources": self.setting_sources,
-            }
-        )
+        payload_dict: dict[str, Any] = {
+            "user_input": self.format_prompt(prompt),
+            "is_first": is_first,
+            "continue_conversation": self.continue_conversation,
+            "last_session_id": self._last_session_id,
+            "setting_sources": self.setting_sources,
+        }
+        if self.model:
+            payload_dict["model"] = self.model
+        if self.env:
+            payload_dict["env"] = self.env
+
+        payload = json.dumps(payload_dict)
 
         # print(payload)
 
@@ -282,6 +294,8 @@ def claude_code_sdk(
     start: bool = True,
     session_id: Optional[str] = None,
     new_session: bool = False,
+    model: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
     **kwargs,
 ) -> Optional[SpychOrchestrator]:
     """
@@ -371,6 +385,8 @@ def claude_code_sdk(
         response_style=response_style,
         session_id=session_id,
         new_session=new_session,
+        model=model,
+        env=env,
         **kwargs,
     )
 
@@ -402,6 +418,8 @@ class LocalClaudeCodeCLIResponder(BaseResponder):
         response_style: Optional[str] = None,
         session_id: Optional[str] = None,
         new_session: bool = False,
+        model: Optional[str] = None,
+        env: Optional[dict[str, str]] = None,
         **kwargs,
     ) -> None:
         """
@@ -486,6 +504,10 @@ class LocalClaudeCodeCLIResponder(BaseResponder):
         )
         self.continue_conversation = continue_conversation
         self.show_tool_events = show_tool_events
+        self.model = model
+        self.env: Optional[dict[str, str]] = (
+            dict(env) if env is not None else None
+        )
         self.first_call = True
 
         # Strips inline tool call XML that the CLI embeds in assistant text blocks:
@@ -531,13 +553,16 @@ class LocalClaudeCodeCLIResponder(BaseResponder):
             "--verbose",
         ]
 
+        if self.model:
+            cmd.extend(["--model", self.model])
+
         if self.continue_conversation:
             if self._last_session_id:
                 cmd.extend(["--resume", self._last_session_id])
             elif not is_first:
                 cmd.extend(["--resume", "latest"])
 
-        stream = StreamJsonCommand(cmd, input_text=user_input)
+        stream = StreamJsonCommand(cmd, input_text=user_input, env=self.env)
         result_text = ""
 
         try:
@@ -685,6 +710,8 @@ def claude_code_cli(
     start: bool = True,
     session_id: Optional[str] = None,
     new_session: bool = False,
+    model: Optional[str] = None,
+    env: Optional[dict[str, str]] = None,
     **kwargs,
 ) -> Optional[SpychOrchestrator]:
     """
@@ -756,6 +783,371 @@ def claude_code_cli(
         response_style=response_style,
         session_id=session_id,
         new_session=new_session,
+        model=model,
+        env=env,
+        **kwargs,
+    )
+
+    orchestrator = SpychOrchestrator(
+        entries=[
+            {
+                "responder": responder,
+                "wake_words": wake_words,
+                "terminate_words": terminate_words,
+            }
+        ],
+        spych_wake_kwargs=spych_wake_kwargs,
+    )
+    if start:
+        orchestrator.start()
+    return orchestrator
+
+
+class ClaudeLocalResponder(LocalClaudeCodeSDKResponder):
+    def __init__(
+        self,
+        spych_object: "Spych",
+        model: str = "qwen3-coder:latest",
+        host: str = "http://localhost:11434",
+        auth_token: str = "ollama",
+        continue_conversation: bool = True,
+        listen_duration: int | float | str = 0,
+        name: Optional[str] = None,
+        setting_sources: list[str] = ["user", "project", "local"],
+        show_tool_events: bool = True,
+        use_speaker: bool = True,
+        speaker_voice: str = "af_heart",
+        response_style: Optional[str] = None,
+        session_id: Optional[str] = None,
+        new_session: bool = False,
+        env: Optional[dict[str, str]] = None,
+        **kwargs,
+    ) -> None:
+        """
+        Usage:
+
+        - A responder that runs the Claude Code Agent SDK harness against a
+          local Anthropic-compatible model server (such as Ollama).
+        - Isolates the Anthropic routing environment variables inside the
+          spawned Claude subprocess so it can safely run alongside the standard
+          cloud-backed Claude responder in multi-agent sessions.
+
+        Requires:
+
+        - `spych_object`:
+            - Type: Spych
+            - What: An initialized Spych instance used to record and transcribe audio.
+
+        Optional:
+
+        - `model`:
+            - Type: str
+            - What: Local model name served by Ollama (or another Anthropic-compatible
+              server), e.g. "qwen3-coder:latest" or "qwen4:latest".
+            - Default: "qwen3-coder:latest"
+
+        - `host`:
+            - Type: str
+            - What: Base URL of the local Anthropic-compatible server.
+            - Default: "http://localhost:11434"
+
+        - `auth_token`:
+            - Type: str
+            - What: Value passed as ANTHROPIC_AUTH_TOKEN to Claude Code.
+            - Default: "ollama"
+
+        - `continue_conversation`:
+            - Type: bool
+            - What: Whether to resume the most recent session between turns.
+            - Default: True
+
+        - `listen_duration`:
+            - Type: int | float | str
+            - What: How long to listen after the wake word (0 or "auto" uses VAD).
+            - Default: 0
+
+        - `name`:
+            - Type: str | None
+            - What: Custom display name for the responder.
+            - Default: "Claude Local"
+
+        - `setting_sources`:
+            - Type: list[str]
+            - What: Local Claude Code settings sources to load ("user", "project", "local").
+            - Default: ["user", "project", "local"]
+
+        - `show_tool_events`:
+            - Type: bool
+            - What: Whether to display live tool start/end events.
+            - Default: True
+
+        - `use_speaker`:
+            - Type: bool
+            - What: Whether to speak responses aloud via TTS.
+            - Default: True
+
+        - `speaker_voice`:
+            - Type: str
+            - What: Voice ID for spoken responses.
+            - Default: "af_heart"
+
+        - `response_style`:
+            - Type: str | None
+            - What: Style preset or custom instruction for spoken summaries.
+            - Default: None
+
+        - `env`:
+            - Type: dict[str, str] | None
+            - What: Extra environment variables merged on top of the local
+              Anthropic routing defaults for the Claude subprocess.
+            - Default: None
+
+        Notes:
+
+        - Maps ANTHROPIC_MODEL as well as ANTHROPIC_DEFAULT_OPUS_MODEL,
+          ANTHROPIC_DEFAULT_SONNET_MODEL, and ANTHROPIC_DEFAULT_HAIKU_MODEL to
+          `model` so Claude Code's internal subagent/utility calls do not 404
+          against the local backend.
+        - Clears ANTHROPIC_API_KEY in the subprocess environment so Claude Code
+          authenticates via ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN rather than
+          a cloud API key present in the parent shell.
+        """
+        clean_host = host.rstrip("/")
+        local_env: dict[str, str] = {
+            "ANTHROPIC_BASE_URL": clean_host,
+            "ANTHROPIC_AUTH_TOKEN": auth_token,
+            "ANTHROPIC_API_KEY": "",
+            "ANTHROPIC_MODEL": model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        }
+        if env:
+            local_env.update(env)
+
+        self.host = clean_host
+        self.auth_token = auth_token
+
+        super().__init__(
+            spych_object=spych_object,
+            continue_conversation=continue_conversation,
+            listen_duration=listen_duration,
+            name=name or "Claude Local",
+            setting_sources=setting_sources,
+            show_tool_events=show_tool_events,
+            use_speaker=use_speaker,
+            speaker_voice=speaker_voice,
+            response_style=response_style,
+            session_id=session_id,
+            new_session=new_session,
+            model=model,
+            env=local_env,
+            **kwargs,
+        )
+
+    def healthcheck(self) -> bool:
+        """
+        Usage:
+
+        - Verifies that the configured local server is reachable and, when it
+          exposes Ollama's `/api/tags` endpoint, that the requested model is
+          available locally.
+
+        Returns:
+
+        - `is_healthy`:
+            - Type: bool
+            - What: True if the server is reachable and (for Ollama) the model
+              is installed; False otherwise.
+        """
+        try:
+            response = requests.get(f"{self.host}/api/tags", timeout=3)
+        except requests.RequestException:
+            CliPrinter.info(
+                f"Failed to connect to local model server at {self.host}. "
+                "Check that Ollama (or your local server) is running and the host URL is correct.",
+                color=theme.error,
+            )
+            return False
+
+        # Non-Ollama Anthropic-compatible servers (e.g. LM Studio, vLLM, llama.cpp)
+        # may not expose /api/tags; since the server responded, allow startup.
+        if response.status_code != 200:
+            return True
+
+        try:
+            data = response.json()
+        except ValueError:
+            return True
+
+        models = data.get("models")
+        if not isinstance(models, list):
+            return True
+
+        model_names = [m.get("name", "") for m in models if isinstance(m, dict)]
+        candidates = {self.model}
+        if self.model and ":" not in self.model:
+            candidates.add(f"{self.model}:latest")
+
+        if not any(name in candidates for name in model_names):
+            CliPrinter.info(
+                f"Ollama is reachable at {self.host}, but the specified model "
+                f"'{self.model}' was not found.",
+                color=theme.error,
+            )
+            CliPrinter.info(
+                f"Available models: {', '.join(model_names)}",
+                color=theme.error,
+            )
+            CliPrinter.info(
+                f"Pass --model <name> or run `ollama pull {self.model}` to download it.",
+                color=theme.error,
+            )
+            return False
+
+        return True
+
+
+def claude_local(
+    model: str = "qwen3-coder:latest",
+    host: str = "http://localhost:11434",
+    auth_token: str = "ollama",
+    wake_words: list[str] = ["claude local", "local claude"],
+    terminate_words: list[str] = ["terminate"],
+    listen_duration: int | float | str = 0,
+    continue_conversation: bool = True,
+    setting_sources: list[str] = ["user", "project", "local"],
+    show_tool_events: bool = True,
+    name: Optional[str] = None,
+    use_speaker: bool = True,
+    speaker_voice: str = "af_heart",
+    response_style: Optional[str] = None,
+    spych_kwargs: Optional[dict[str, Any]] = None,
+    spych_wake_kwargs: Optional[dict[str, Any]] = None,
+    start: bool = True,
+    session_id: Optional[str] = None,
+    new_session: bool = False,
+    env: Optional[dict[str, str]] = None,
+    **kwargs,
+) -> Optional[SpychOrchestrator]:
+    """
+    Usage:
+
+    - Starts a wake word listener that runs Claude Code (via the Agent SDK)
+      backed by a local Ollama or Anthropic-compatible model server.
+
+    Optional:
+
+    - `model`:
+        - Type: str
+        - What: Local model name (e.g. "qwen3-coder:latest", "qwen4:latest").
+        - Default: "qwen3-coder:latest"
+
+    - `host`:
+        - Type: str
+        - What: Base URL of the local Ollama / Anthropic-compatible server.
+        - Default: "http://localhost:11434"
+
+    - `auth_token`:
+        - Type: str
+        - What: Value passed as ANTHROPIC_AUTH_TOKEN.
+        - Default: "ollama"
+
+    - `wake_words`:
+        - Type: list[str]
+        - What: Wake words that trigger the local Claude responder.
+        - Default: ["claude local", "local claude"]
+
+    - `terminate_words`:
+        - Type: list[str]
+        - What: Words that stop the listener.
+        - Default: ["terminate"]
+
+    - `listen_duration`:
+        - Type: int | float | str
+        - What: Seconds to listen after wake word (0 = VAD auto).
+        - Default: 0
+
+    - `continue_conversation`:
+        - Type: bool
+        - What: Whether to resume the most recent session between turns.
+        - Default: True
+
+    - `setting_sources`:
+        - Type: list[str]
+        - What: Claude Code settings sources to load.
+        - Default: ["user", "project", "local"]
+
+    - `show_tool_events`:
+        - Type: bool
+        - What: Whether to display live tool start/end events.
+        - Default: True
+
+    - `name`:
+        - Type: str | None
+        - What: Custom display name for the responder.
+        - Default: None (uses "Claude Local")
+
+    - `use_speaker`:
+        - Type: bool
+        - What: Whether to speak responses aloud via TTS.
+        - Default: True
+
+    - `speaker_voice`:
+        - Type: str
+        - What: Voice ID for spoken responses.
+        - Default: "af_heart"
+
+    - `response_style`:
+        - Type: str | None
+        - What: Style preset or custom instruction for spoken output.
+        - Default: None
+
+    - `spych_kwargs`:
+        - Type: dict | None
+        - What: Additional keyword arguments passed to the Spych constructor.
+        - Default: None
+
+    - `spych_wake_kwargs`:
+        - Type: dict | None
+        - What: Additional keyword arguments passed to SpychWake via SpychOrchestrator.
+        - Default: None
+
+    - `start`:
+        - Type: bool
+        - What: Whether to immediately start the orchestrator loop.
+        - Default: True
+
+    - `env`:
+        - Type: dict[str, str] | None
+        - What: Extra environment variable overrides for the Claude subprocess.
+        - Default: None
+
+    Returns:
+
+    - `orchestrator`:
+        - Type: SpychOrchestrator
+        - What: The constructed SpychOrchestrator instance.
+    """
+    spych_kwargs = {"whisper_model": "base.en", **(spych_kwargs or {})}
+    spych_object = Spych(**spych_kwargs)
+
+    responder = ClaudeLocalResponder(
+        spych_object=spych_object,
+        model=model,
+        host=host,
+        auth_token=auth_token,
+        continue_conversation=continue_conversation,
+        listen_duration=listen_duration,
+        setting_sources=setting_sources,
+        show_tool_events=show_tool_events,
+        name=name,
+        use_speaker=use_speaker,
+        speaker_voice=speaker_voice,
+        response_style=response_style,
+        session_id=session_id,
+        new_session=new_session,
+        env=env,
         **kwargs,
     )
 

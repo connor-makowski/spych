@@ -21,7 +21,6 @@ from spych.session_store import (
     latest_session_for_workspace,
 )
 from spych.spinners import Spinner
-from spych.speaker import Speaker
 from spych.utils import (
     Notify,
     get_response_style,
@@ -279,6 +278,8 @@ class BaseResponder(Notify):
             self.dashboard.load_history(history_to_load)
 
         if use_speaker:
+            from spych.speaker import Speaker
+
             self.speaker = Speaker(speaker_voice, backend=speaker_backend)
 
             def _on_playback_start():
