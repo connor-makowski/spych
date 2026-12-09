@@ -294,6 +294,7 @@ def get_backend(
     voice: str,
     backend_name: str = "",
     language_id: str = "",
+    quiet: bool = False,
 ) -> BaseBackend:
     """
     Usage:
@@ -327,6 +328,13 @@ def get_backend(
           backend_name is "chatterbox_multilingual" (e.g. "es", "en", "fr").
         - Default: "" (resolved to "en" for the multilingual backend)
 
+    - `quiet`:
+        - Type: bool
+        - What: When True, suppresses printing backend initialization error
+          messages to stdout (e.g. during background warmup while the TUI owns
+          the terminal).
+        - Default: False
+
     Returns:
 
     - `backend`:
@@ -355,7 +363,7 @@ def get_backend(
             errors.append(f"{backend_class.__name__}: {str(e)}")
             continue
 
-    if errors:
+    if errors and not quiet:
         error_msg = "\n".join([f"  - {e}" for e in errors])
         print(
             f"\033[91m[spych] Failed to initialize TTS backends:\n{error_msg}\033[0m"

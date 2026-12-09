@@ -1,20 +1,25 @@
-from typing import Optional, Callable
-import os
-
-os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
-
+from typing import TYPE_CHECKING, Any, Callable, Optional
 import io
+import os
 import threading
 import time
 import wave
-import numpy as np
-import pygame
-from spych.speaker.backends import get_backend
+
+os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
+
+if TYPE_CHECKING:
+    import numpy as np
+
+_MIXER_INIT_LOCK = threading.Lock()
 
 
 class Speaker:
     def __init__(
-        self, voice: str = "", backend: str = "", language_id: str = ""
+        self,
+        voice: str = "",
+        backend: str = "",
+        language_id: str = "",
+        async_init: bool = False,
     ) -> None:
         """
         Usage:
@@ -22,7 +27,6 @@ class Speaker:
         - Initializes a Speaker that converts text to speech.
           Attempts to use Chatterbox (high quality, slower) first.
           Falls back to Kokoro (lightweight) if Chatterbox is not available.
-          Falls back to a silent (print-only) backend if neither is available.
 
         Optional:
 
@@ -47,8 +51,14 @@ class Speaker:
             - What: BCP-47 language code forwarded to ChatterboxMultilingualBackend
               when backend="chatterbox_multilingual" (e.g. "es", "en", "fr").
             - Default: "" (resolved to "en" by the multilingual backend)
+
+        - `async_init`:
+            - Type: bool
+            - What: When True, initializes pygame and loads the TTS backend in a
+              background daemon thread so startup does not block. The first
+              `speak()` / `backend` access automatically waits for warm-up to finish.
+            - Default: False
         """
-        pygame.mixer.init()
         self.voice = voice
         self.interrupted = threading.Event()
         self.speaking_complete = threading.Event()
@@ -57,15 +67,76 @@ class Speaker:
         self.on_playback_start = None
         self.on_playback_complete = None
 
-        self.backend = get_backend(
-            speaker=self,
-            voice=voice,
-            backend_name=backend,
-            language_id=language_id,
-        )
+        self._backend: Any = None
+        self._backend_error: Optional[Exception] = None
+        self._ready = threading.Event()
+        self._mixer_initialized = False
+        self._async_init = async_init
 
-    def play_pcm_array(self, audio: np.ndarray, sample_rate: int) -> None:
+        if async_init:
+            self._init_thread: Optional[threading.Thread] = threading.Thread(
+                target=self._init_backend,
+                args=(backend, language_id),
+                daemon=True,
+            )
+            self._init_thread.start()
+        else:
+            self._init_thread = None
+            self._init_backend(backend, language_id)
+            if self._backend_error is not None:
+                raise self._backend_error
+
+    def _init_backend(self, backend_name: str, language_id: str) -> None:
+        """Initializes pygame mixer and loads the requested TTS backend."""
+        try:
+            import pygame
+            from spych.speaker.backends import get_backend
+
+            with _MIXER_INIT_LOCK:
+                if not pygame.mixer.get_init():
+                    pygame.mixer.init()
+            self._mixer_initialized = True
+
+            self._backend = get_backend(
+                speaker=self,
+                voice=self.voice,
+                backend_name=backend_name,
+                language_id=language_id,
+                quiet=self._async_init,
+            )
+        except Exception as exc:
+            self._backend_error = exc
+        finally:
+            self._ready.set()
+
+    @property
+    def is_ready(self) -> bool:
+        """Returns True once background TTS initialization has completed."""
+        return self._ready.is_set()
+
+    def wait_until_ready(self) -> None:
+        """Blocks until TTS initialization completes; re-raises any init error."""
+        self._ready.wait()
+        if self._backend_error is not None:
+            raise self._backend_error
+
+    @property
+    def backend(self) -> Any:
+        """Returns the initialized TTS backend, waiting for async warm-up if needed."""
+        self.wait_until_ready()
+        return self._backend
+
+    @backend.setter
+    def backend(self, value: Any) -> None:
+        self._backend = value
+        self._backend_error = None
+        self._ready.set()
+
+    def play_pcm_array(self, audio: "np.ndarray", sample_rate: int) -> None:
         """Helper to play a numpy PCM array via pygame."""
+        import numpy as np
+        import pygame
+
         if not self.__playback_started__:
             self.__playback_started__ = True
             if self.on_playback_start:
@@ -97,7 +168,10 @@ class Speaker:
           Blocks until playback is complete.
         """
         self.interrupted.clear()
-        self.backend.speak(text)
+        backend = self.backend
+        if self.interrupted.is_set():
+            return
+        backend.speak(text)
 
     def speak_async(
         self, text: str, on_complete: Optional[Callable[[], None]] = None
@@ -119,7 +193,9 @@ class Speaker:
         def run_speak():
             try:
                 if not self.interrupted.is_set():
-                    self.speak(text)
+                    backend = self.backend
+                    if not self.interrupted.is_set():
+                        backend.speak(text)
             except Exception:
                 pass
             finally:
@@ -145,4 +221,8 @@ class Speaker:
     def interrupt(self) -> None:
         """Stops any in-progress speak call immediately."""
         self.interrupted.set()
-        pygame.mixer.music.stop()
+        if self._mixer_initialized:
+            import pygame
+
+            if pygame.mixer.get_init():
+                pygame.mixer.music.stop()

@@ -57,3 +57,66 @@ def test_speaker_and_echo_responder():
     assert result.response == "Echo: hello world"
     assert result.summary == "Heard: hello world"
     assert result.requires_user_feedback is False
+
+
+def test_speaker_async_init(monkeypatch):
+    import threading
+    import spych.speaker.backends as backends_mod
+
+    gate = threading.Event()
+    spoken: list[str] = []
+
+    class FakeBackend:
+        def speak(self, text: str) -> None:
+            spoken.append(text)
+
+    def slow_get_backend(
+        speaker, voice, backend_name="", language_id="", quiet=False
+    ):
+        gate.wait(timeout=5)
+        return FakeBackend()
+
+    monkeypatch.setattr(backends_mod, "get_backend", slow_get_backend)
+
+    # 1. async_init returns immediately without blocking on slow backend load
+    speaker = Speaker(voice="af_heart", async_init=True)
+    assert speaker.is_ready is False
+
+    # Calling interrupt() before warmup finishes must be safe
+    speaker.interrupt()
+
+    # Queue speak_async before backend is ready; it should wait and then speak
+    done = threading.Event()
+    speaker.speak_async("hello async", on_complete=done.set)
+    gate.set()
+    assert done.wait(timeout=5)
+    speaker.wait_for_speak()
+    assert speaker.is_ready is True
+    assert spoken == ["hello async"]
+
+    # 2. Interrupting while waiting for warmup skips speaking stale text
+    gate.clear()
+    spoken.clear()
+    speaker2 = Speaker(voice="af_heart", async_init=True)
+    done2 = threading.Event()
+    speaker2.speak_async("should be skipped", on_complete=done2.set)
+    speaker2.interrupt()
+    gate.set()
+    assert done2.wait(timeout=5)
+    assert spoken == []
+
+    # 3. Errors during async init surface on wait_until_ready, but speak_async completes cleanly
+    def failing_get_backend(
+        speaker, voice, backend_name="", language_id="", quiet=False
+    ):
+        raise RuntimeError("backend boom")
+
+    monkeypatch.setattr(backends_mod, "get_backend", failing_get_backend)
+    speaker3 = Speaker(voice="af_heart", async_init=True)
+    with pytest.raises(RuntimeError, match="backend boom"):
+        speaker3.wait_until_ready()
+
+    done3 = threading.Event()
+    speaker3.speak_async("ignored", on_complete=done3.set)
+    assert done3.wait(timeout=5)
+    assert not speaker3.is_speaking()

@@ -280,7 +280,9 @@ class BaseResponder(Notify):
         if use_speaker:
             from spych.speaker import Speaker
 
-            self.speaker = Speaker(speaker_voice, backend=speaker_backend)
+            self.speaker = Speaker(
+                speaker_voice, backend=speaker_backend, async_init=True
+            )
 
             def _on_playback_start():
                 if self.dashboard is not None:
